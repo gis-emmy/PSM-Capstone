@@ -1,4 +1,4 @@
-// Export Routes - GeoJSON and Excel Data Export
+// Export Routes - GeoPackage and Excel Data Export
 // Allows users to export spatial data within a bounding box or radius
 
 const express = require('express');
@@ -312,18 +312,28 @@ module.exports = function(pool) {
       const response = await axios.get('https://api.inaturalist.org/v1/observations', { params });
       
       if (response.data && response.data.results) {
-        return response.data.results.map(obs => ({
-          id: obs.id,
-          common_name: obs.taxon?.preferred_common_name || 'Unknown',
-          scientific_name: obs.taxon?.name || 'Unknown',
-          observation_date: obs.observed_on,
-          quality_grade: obs.quality_grade,
-          photo_url: obs.photos?.[0]?.medium_url || null,
-          latitude: obs.geom?.coordinates?.[1] || obs.place_town_name,
-          longitude: obs.geom?.coordinates?.[0] || null,
-          user_login: obs.user?.login,
-          data_source: 'iNaturalist'
-        }));
+        return response.data.results.map(obs => {
+          // iNaturalist returns location as "lat,lng" string
+          let latitude = null;
+          let longitude = null;
+          if (obs.location) {
+            const parts = obs.location.split(',');
+            latitude = parseFloat(parts[0]);
+            longitude = parseFloat(parts[1]);
+          }
+          return {
+            id: obs.id,
+            common_name: obs.taxon?.preferred_common_name || 'Unknown',
+            scientific_name: obs.taxon?.name || 'Unknown',
+            observation_date: obs.observed_on,
+            quality_grade: obs.quality_grade,
+            photo_url: obs.photos?.[0]?.medium_url || null,
+            latitude,
+            longitude,
+            user_login: obs.user?.login,
+            data_source: 'iNaturalist'
+          };
+        });
       }
       return [];
     } catch (error) {
@@ -348,7 +358,7 @@ module.exports = function(pool) {
         spatialRel: 'esriSpatialRelIntersects',
         inSR: JSON.stringify({ wkid: 4326 }),
         outSR: JSON.stringify({ wkid: 4326 }),
-        f: 'json',
+        f: 'geojson',
         returnGeometry: 'true',
         outFields: '*'
       };
@@ -400,7 +410,7 @@ module.exports = function(pool) {
         inSR: JSON.stringify({ wkid: 4326 }),
         outSR: JSON.stringify({ wkid: 4326 }),
         outFields: '*',
-        f: 'json',
+        f: 'geojson',
         returnGeometry: 'true'
       };
 
@@ -566,21 +576,27 @@ module.exports = function(pool) {
     // HUC-12 Watersheds
     if (data.huc12 && data.huc12.length > 0) {
       const sheet = workbook.addWorksheet('HUC12');
-      const headers = Object.keys(data.huc12[0]);
+      const excelRows = data.huc12.map(({ geometry, ...rest }) => rest);
+      const headers = Object.keys(excelRows[0]);
       sheet.addRow(headers);
-      data.huc12.forEach(row => sheet.addRow(Object.values(row)));
+      excelRows.forEach(row => sheet.addRow(Object.values(row)));
     }
 
     // Flood Zones
     if (data.floodZones && data.floodZones.length > 0) {
       const sheet = workbook.addWorksheet('Flood_Zones');
-      const headers = Object.keys(data.floodZones[0]);
+      const excelRows = data.floodZones.map(({ geometry, ...rest }) => rest);
+      const headers = Object.keys(excelRows[0]);
       sheet.addRow(headers);
-      data.floodZones.forEach(row => sheet.addRow(Object.values(row)));
+      excelRows.forEach(row => sheet.addRow(Object.values(row)));
     }
 
     return await workbook.xlsx.writeBuffer();
   }
+
+  // ============================================================================
+  // GEOPACKAGE GENERATION - SQLite with Spatial Data
+  // ============================================================================
 
   async function generateGeoJSON(data, bbox) {
     const archiver = require('archiver');
@@ -684,27 +700,12 @@ module.exports = function(pool) {
       // 2. eBird Locations
       if (data.ebirdLocations && data.ebirdLocations.length > 0) {
         console.log('[GeoJSON] Processing eBird locations:', data.ebirdLocations.length);
-        
-        // Create a map of observations by location_id for quick lookup
-        const observationsByLocation = {};
-        if (data.ebirdObservations && data.ebirdObservations.length > 0) {
-          data.ebirdObservations.forEach(obs => {
-            if (!observationsByLocation[obs.location_id]) {
-              observationsByLocation[obs.location_id] = [];
-            }
-            observationsByLocation[obs.location_id].push(obs);
-          });
-        }
-        
         const features = [];
         data.ebirdLocations.forEach(location => {
           const lon = parseFloat(location.longitude);
           const lat = parseFloat(location.latitude);
           
           if (!isNaN(lon) && !isNaN(lat)) {
-            // Get observations for this location
-            const locationObservations = observationsByLocation[location.location_id] || [];
-            
             features.push({
               type: 'Feature',
               geometry: {
@@ -712,16 +713,15 @@ module.exports = function(pool) {
                 coordinates: [lon, lat]
               },
               properties: {
+                location_id: location.location_id,
                 location_name: location.location_name,
                 country_code: location.country_code,
                 subnational1_code: location.subnational1_code,
                 subnational2_code: location.subnational2_code,
                 elevation_m: location.elevation_m,
                 observation_count: location.observation_count,
-                unique_species_count: location.unique_species_count,
                 first_observation_date: location.first_observation_date,
-                last_observation_date: location.last_observation_date,
-                observations: locationObservations
+                last_observation_date: location.last_observation_date
               }
             });
           }
@@ -803,37 +803,6 @@ module.exports = function(pool) {
         console.log('[GeoJSON] Created 04_inaturalist_observations.geojson');
       }
 
-      // 4b. Water Quality Results
-      if (data.waterQualityResults && data.waterQualityResults.length > 0) {
-        console.log('[GeoJSON] Processing water quality results:', data.waterQualityResults.length);
-        const features = [];
-        data.waterQualityResults.forEach(result => {
-          // Water quality results don't have direct geometry, but we can use the station location
-          // For now, we'll store them as attribute-rich records indexed by monitoring location
-          features.push({
-            type: 'Feature',
-            geometry: null,  // No geometry for results themselves
-            properties: {
-              monitoring_location_id: result.monitoring_location_id,
-              activity_id: result.activity_id,
-              date: result.date,
-              parameter: result.parameter,
-              result_value: result.result_value,
-              units: result.units,
-              status: result.status,
-              media: result.media
-            }
-          });
-        });
-
-        const geojson = createFeatureCollection(features);
-        fs.writeFileSync(
-          path.join(exportDir, '04b_water_quality_results.geojson'),
-          JSON.stringify(geojson, null, 2)
-        );
-        console.log('[GeoJSON] Created 04b_water_quality_results.geojson with', features.length, 'results');
-      }
-
       // 5. HUC12 Watersheds
       if (data.huc12 && data.huc12.length > 0) {
         console.log('[GeoJSON] Processing HUC12 watersheds:', data.huc12.length);
@@ -863,12 +832,14 @@ module.exports = function(pool) {
           }
         });
 
-        const geojson = createFeatureCollection(features);
-        fs.writeFileSync(
-          path.join(exportDir, '05_huc12_watersheds.geojson'),
-          JSON.stringify(geojson, null, 2)
-        );
-        console.log('[GeoJSON] Created 05_huc12_watersheds.geojson with', features.length, 'features');
+        if (features.length > 0) {
+          const geojson = createFeatureCollection(features);
+          fs.writeFileSync(
+            path.join(exportDir, '05_huc12_watersheds.geojson'),
+            JSON.stringify(geojson, null, 2)
+          );
+          console.log('[GeoJSON] Created 05_huc12_watersheds.geojson');
+        }
       }
 
       // 6. Flood Zones
@@ -900,12 +871,14 @@ module.exports = function(pool) {
           }
         });
 
-        const geojson = createFeatureCollection(features);
-        fs.writeFileSync(
-          path.join(exportDir, '06_flood_zones.geojson'),
-          JSON.stringify(geojson, null, 2)
-        );
-        console.log('[GeoJSON] Created 06_flood_zones.geojson with', features.length, 'features');
+        if (features.length > 0) {
+          const geojson = createFeatureCollection(features);
+          fs.writeFileSync(
+            path.join(exportDir, '06_flood_zones.geojson'),
+            JSON.stringify(geojson, null, 2)
+          );
+          console.log('[GeoJSON] Created 06_flood_zones.geojson');
+        }
       }
 
       // Create ZIP file
@@ -944,6 +917,693 @@ module.exports = function(pool) {
   }
 
   // ============================================================================
+  // LEGACY GEOPACKAGE FUNCTION (KEPT FOR REFERENCE)
+  // ============================================================================
+
+  function generateGeoPackage(data, bbox) {
+    const Database = require('better-sqlite3');
+    const fs = require('fs');
+    const path = require('path');
+    const os = require('os');
+    const tmpDir = os.tmpdir();
+    const dbPath = path.join(tmpDir, `export_${Date.now()}.gpkg`);
+
+    console.log('[GeoPackage] Creating spatially-enabled SQLite database at:', dbPath);
+    console.log('[GeoPackage] Data summary:', {
+      waterQualityStations: data.waterQualityStations?.length || 0,
+      waterQualityResults: data.waterQualityResults?.length || 0,
+      ebirdLocations: data.ebirdLocations?.length || 0,
+      ebirdObservations: data.ebirdObservations?.length || 0,
+      climateStations: data.climateStations?.length || 0,
+      climateNormals: data.climateNormals?.length || 0,
+      inaturalist: data.inaturalist?.length || 0,
+      huc12: data.huc12?.length || 0,
+      floodZones: data.floodZones?.length || 0
+    });
+
+    try {
+      const db = new Database(dbPath);
+
+      // Enable GeoPackage format
+      db.pragma('application_id = 1196444487');
+      db.pragma('user_version = 10300');
+
+      // Create required GeoPackage tables
+      db.exec(`
+        CREATE TABLE gpkg_spatial_ref_sys (
+          srs_id INTEGER PRIMARY KEY,
+          organization_coordsys_id INTEGER NOT NULL,
+          organization TEXT,
+          definition TEXT NOT NULL,
+          description TEXT
+        );
+
+        CREATE TABLE gpkg_contents (
+          table_name TEXT PRIMARY KEY,
+          data_type TEXT NOT NULL,
+          identifier TEXT UNIQUE,
+          description TEXT,
+          last_change TEXT,
+          min_x REAL,
+          min_y REAL,
+          max_x REAL,
+          max_y REAL,
+          srs_id INTEGER
+        );
+
+        CREATE TABLE gpkg_geometry_columns (
+          table_name TEXT NOT NULL,
+          column_name TEXT NOT NULL,
+          geometry_type_name TEXT NOT NULL,
+          srs_id INTEGER NOT NULL,
+          z INTEGER NOT NULL DEFAULT 0,
+          m INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (table_name, column_name)
+        );
+      `);
+
+      // Insert WGS 84 spatial reference - use standard EPSG definition
+      db.prepare(`
+        INSERT OR IGNORE INTO gpkg_spatial_ref_sys 
+        (srs_id, organization_coordsys_id, organization, definition, description)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(4326, 4326, 'EPSG', 
+        'GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433,9001]],TOWGS84[0,0,0,0,0,0,0]]',
+        'WGS 84 - World Geodetic System 1984');
+      
+      console.log('[GeoPackage] Inserted spatial reference system EPSG:4326');
+
+      // Create water quality stations table
+      if (data.waterQualityStations && data.waterQualityStations.length > 0) {
+        console.log('[GeoPackage] Creating water_quality_stations table...');
+        db.exec(`
+          CREATE TABLE water_quality_stations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            station_id TEXT NOT NULL UNIQUE,
+            monitoring_location_identifier TEXT NOT NULL,
+            monitoring_location_name TEXT,
+            organization_name TEXT,
+            monitoring_location_type TEXT,
+            huc_code TEXT,
+            drainage_area_square_miles REAL,
+            geom BLOB,
+            latitude REAL,
+            longitude REAL
+          )
+        `);
+
+        const stmtWQ = db.prepare(`
+          INSERT INTO water_quality_stations 
+          (station_id, monitoring_location_identifier, monitoring_location_name, organization_name,
+           monitoring_location_type, huc_code, drainage_area_square_miles, geom, latitude, longitude)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const insertMany = db.transaction((records) => {
+          for (const station of records) {
+            try {
+              // Convert to WKB binary format for GeoPackage
+              const point = new wkx.Point(station.longitude, station.latitude);
+              const wkbResult = point.toWkb();
+              
+              // Convert WKB Uint8Array to Buffer
+              let wkbBuffer = null;
+              if (Buffer.isBuffer(wkbResult)) {
+                wkbBuffer = wkbResult;
+              } else if (wkbResult instanceof Uint8Array) {
+                // wkx returns Uint8Array, convert to Buffer
+                wkbBuffer = Buffer.from(wkbResult);
+              } else if (typeof wkbResult === 'string') {
+                // If hex string, decode it
+                wkbBuffer = Buffer.from(wkbResult, 'hex');
+              } else {
+                // Last resort conversion
+                wkbBuffer = Buffer.from(wkbResult);
+              }
+              
+              // Wrap with GeoPackage envelope
+              const gpkgBuffer = wrapWkbForGeoPackage(wkbBuffer, 4326);
+              
+              stmtWQ.run(
+                station.station_id,
+                station.monitoring_location_identifier,
+                station.monitoring_location_name,
+                station.organization_name,
+                station.monitoring_location_type,
+                station.huc_code,
+                station.drainage_area_square_miles,
+                gpkgBuffer,  // GeoPackage-wrapped WKB Buffer
+                station.latitude,
+                station.longitude
+              );
+            } catch (e) {
+              console.error(`[GeoPackage] Error converting station geometry for ${station.station_id}:`, e.message);
+            }
+          }
+        });
+
+        insertMany(data.waterQualityStations);
+
+        // Verify geometry was written
+        const geomCheck = db.prepare('SELECT COUNT(*) as count FROM water_quality_stations WHERE geom IS NOT NULL').get();
+        console.log(`[GeoPackage] Water quality stations with geometry: ${geomCheck.count} of ${data.waterQualityStations.length}`);
+
+        db.prepare(`
+          INSERT INTO gpkg_geometry_columns 
+          (table_name, column_name, geometry_type_name, srs_id, z, m)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run('water_quality_stations', 'geom', 'POINT', 4326, 0, 0);
+
+        db.prepare(`
+          INSERT INTO gpkg_contents 
+          (table_name, data_type, identifier, description, last_change, min_x, min_y, max_x, max_y, srs_id)
+          VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?)
+        `).run('water_quality_stations', 'features', 'water_quality_stations', 
+          'EPA Water Quality Monitoring Stations', -180, -90, 180, 90, 4326);
+      }
+
+      // Note: Projects are now display-only from ArcGIS REST service and not exported
+
+      // Create water quality results table
+      if (data.waterQualityResults && data.waterQualityResults.length > 0) {
+        console.log('[GeoPackage] Creating water_quality_results table...');
+        db.exec(`
+          CREATE TABLE water_quality_results (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            monitoring_location_id TEXT,
+            activity_id TEXT,
+            date TEXT,
+            parameter TEXT,
+            result_value TEXT,
+            units TEXT,
+            status TEXT,
+            media TEXT
+          )
+        `);
+
+        const stmtRes = db.prepare(`
+          INSERT INTO water_quality_results 
+          (monitoring_location_id, activity_id, date, parameter, result_value, units, status, media)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const insertResults = db.transaction((records) => {
+          for (const result of records) {
+            stmtRes.run(
+              result.monitoring_location_id, result.activity_id, result.date,
+              result.parameter, result.result_value, result.units, result.status, result.media
+            );
+          }
+        });
+
+        insertResults(data.waterQualityResults);
+
+        db.prepare(`
+          INSERT INTO gpkg_contents 
+          (table_name, data_type, identifier, description, last_change, srs_id)
+          VALUES (?, ?, ?, ?, datetime('now'), ?)
+        `).run('water_quality_results', 'attributes', 'water_quality_results', 
+          'EPA Water Quality Measurement Results', 4326);
+      }
+
+      // Create eBird locations table
+      if (data.ebirdLocations && data.ebirdLocations.length > 0) {
+        console.log('[GeoPackage] Creating ebird_locations table...');
+        db.exec(`
+          CREATE TABLE ebird_locations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            location_id TEXT NOT NULL UNIQUE,
+            location_name TEXT,
+            observation_count INTEGER,
+            unique_species_count INTEGER,
+            first_observation_date TEXT,
+            last_observation_date TEXT,
+            geom BLOB,
+            latitude REAL,
+            longitude REAL
+          )
+        `);
+
+        const stmtEbird = db.prepare(`
+          INSERT INTO ebird_locations 
+          (location_id, location_name, observation_count, unique_species_count,
+           first_observation_date, last_observation_date, geom, latitude, longitude)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const insertEbird = db.transaction((records) => {
+          for (const loc of records) {
+            try {
+              // Convert to WKB binary format for GeoPackage
+              const point = new wkx.Point(loc.longitude, loc.latitude);
+              const wkbResult = point.toWkb();
+              
+              // Convert WKB Uint8Array to Buffer
+              let wkbBuffer = null;
+              if (Buffer.isBuffer(wkbResult)) {
+                wkbBuffer = wkbResult;
+              } else if (wkbResult instanceof Uint8Array) {
+                wkbBuffer = Buffer.from(wkbResult);
+              } else if (typeof wkbResult === 'string') {
+                wkbBuffer = Buffer.from(wkbResult, 'hex');
+              } else {
+                wkbBuffer = Buffer.from(wkbResult);
+              }
+              
+              // Wrap with GeoPackage envelope
+              const gpkgBuffer = wrapWkbForGeoPackage(wkbBuffer, 4326);
+              
+              stmtEbird.run(
+                loc.location_id, loc.location_name, loc.observation_count,
+                loc.unique_species_count, loc.first_observation_date,
+                loc.last_observation_date, gpkgBuffer, loc.latitude, loc.longitude
+              );
+            } catch (e) {
+              console.error(`[GeoPackage] Error converting eBird location geometry for ${loc.location_id}:`, e.message);
+            }
+          }
+        });
+
+        insertEbird(data.ebirdLocations);
+
+        db.prepare(`
+          INSERT INTO gpkg_geometry_columns 
+          (table_name, column_name, geometry_type_name, srs_id, z, m)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run('ebird_locations', 'geom', 'POINT', 4326, 0, 0);
+
+        db.prepare(`
+          INSERT INTO gpkg_contents 
+          (table_name, data_type, identifier, description, last_change, min_x, min_y, max_x, max_y, srs_id)
+          VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?)
+        `).run('ebird_locations', 'features', 'ebird_locations', 
+          'eBird Observation Hotspots', -180, -90, 180, 90, 4326);
+      }
+
+      // Create eBird observations table
+      if (data.ebirdObservations && data.ebirdObservations.length > 0) {
+        console.log('[GeoPackage] Creating ebird_observations table...');
+        db.exec(`
+          CREATE TABLE ebird_observations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            observation_id TEXT,
+            location_id TEXT,
+            species_code TEXT,
+            common_name TEXT,
+            observation_date TEXT,
+            observation_time TEXT,
+            quantity INTEGER
+          )
+        `);
+
+        const stmtObs = db.prepare(`
+          INSERT INTO ebird_observations 
+          (observation_id, location_id, species_code, common_name, observation_date, observation_time, quantity)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const insertObs = db.transaction((records) => {
+          for (const obs of records) {
+            stmtObs.run(
+              obs.observation_id, obs.location_id, obs.species_code,
+              obs.common_name, obs.observation_date, obs.observation_time, obs.quantity
+            );
+          }
+        });
+
+        insertObs(data.ebirdObservations);
+
+        db.prepare(`
+          INSERT INTO gpkg_contents 
+          (table_name, data_type, identifier, description, last_change, srs_id)
+          VALUES (?, ?, ?, ?, datetime('now'), ?)
+        `).run('ebird_observations', 'attributes', 'ebird_observations', 
+          'eBird Species Observations', 4326);
+      }
+
+      // Create climate stations table
+      if (data.climateStations && data.climateStations.length > 0) {
+        console.log('[GeoPackage] Creating climate_stations table...');
+        db.exec(`
+          CREATE TABLE climate_stations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            station_id TEXT NOT NULL UNIQUE,
+            ghcnd_id TEXT,
+            station_name TEXT,
+            elevation_m REAL,
+            geom BLOB,
+            latitude REAL,
+            longitude REAL
+          )
+        `);
+
+        const stmtClimate = db.prepare(`
+          INSERT INTO climate_stations 
+          (station_id, ghcnd_id, station_name, elevation_m, geom, latitude, longitude)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const insertClimate = db.transaction((records) => {
+          for (const station of records) {
+            try {
+              // Convert to WKB binary format for GeoPackage
+              const point = new wkx.Point(station.longitude, station.latitude);
+              const wkbResult = point.toWkb();
+              
+              // Convert WKB Uint8Array to Buffer
+              let wkbBuffer = null;
+              if (Buffer.isBuffer(wkbResult)) {
+                wkbBuffer = wkbResult;
+              } else if (wkbResult instanceof Uint8Array) {
+                wkbBuffer = Buffer.from(wkbResult);
+              } else if (typeof wkbResult === 'string') {
+                wkbBuffer = Buffer.from(wkbResult, 'hex');
+              } else {
+                wkbBuffer = Buffer.from(wkbResult);
+              }
+              
+              // Wrap with GeoPackage envelope
+              const gpkgBuffer = wrapWkbForGeoPackage(wkbBuffer, 4326);
+              
+              stmtClimate.run(
+                station.station_id, station.ghcnd_id, station.station_name,
+                station.elevation_m, gpkgBuffer, station.latitude, station.longitude
+              );
+            } catch (e) {
+              console.error(`[GeoPackage] Error converting climate station geometry for ${station.station_id}:`, e.message);
+            }
+          }
+        });
+
+        insertClimate(data.climateStations);
+
+        db.prepare(`
+          INSERT INTO gpkg_geometry_columns 
+          (table_name, column_name, geometry_type_name, srs_id, z, m)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run('climate_stations', 'geom', 'POINT', 4326, 0, 0);
+
+        db.prepare(`
+          INSERT INTO gpkg_contents 
+          (table_name, data_type, identifier, description, last_change, min_x, min_y, max_x, max_y, srs_id)
+          VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?)
+        `).run('climate_stations', 'features', 'climate_stations', 
+          'Climate Monitoring Stations', -180, -90, 180, 90, 4326);
+      }
+
+      // Create climate normals table
+      if (data.climateNormals && data.climateNormals.length > 0) {
+        console.log('[GeoPackage] Creating climate_normals table...');
+        db.exec(`
+          CREATE TABLE climate_normals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            station_id TEXT,
+            month INTEGER,
+            avg_temp_f REAL,
+            max_temp_f REAL,
+            min_temp_f REAL,
+            avg_precip_in REAL,
+            avg_snowfall_in REAL
+          )
+        `);
+
+        const stmtNorm = db.prepare(`
+          INSERT INTO climate_normals 
+          (station_id, month, avg_temp_f, max_temp_f, min_temp_f, avg_precip_in, avg_snowfall_in)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const insertNorms = db.transaction((records) => {
+          for (const norm of records) {
+            stmtNorm.run(
+              norm.station_id, norm.month, norm.avg_temp_f,
+              norm.max_temp_f, norm.min_temp_f, norm.avg_precip_in, norm.avg_snowfall_in
+            );
+          }
+        });
+
+        insertNorms(data.climateNormals);
+
+        db.prepare(`
+          INSERT INTO gpkg_contents 
+          (table_name, data_type, identifier, description, last_change, srs_id)
+          VALUES (?, ?, ?, ?, datetime('now'), ?)
+        `).run('climate_normals', 'attributes', 'climate_normals', 
+          'Climate Normal Data', 4326);
+      }
+
+      // Create iNaturalist table
+      if (data.inaturalist && data.inaturalist.length > 0) {
+        console.log('[GeoPackage] Creating inaturalist table...');
+        db.exec(`
+          CREATE TABLE inaturalist (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            obs_id TEXT,
+            common_name TEXT,
+            scientific_name TEXT,
+            observation_date TEXT,
+            quality_grade TEXT,
+            user_login TEXT,
+            geom BLOB,
+            latitude REAL,
+            longitude REAL
+          )
+        `);
+
+        const stmtINat = db.prepare(`
+          INSERT INTO inaturalist 
+          (obs_id, common_name, scientific_name, observation_date, quality_grade, user_login, geom, latitude, longitude)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const insertINat = db.transaction((records) => {
+          for (const obs of records) {
+            try {
+              // Convert to WKB binary format for GeoPackage
+              const point = new wkx.Point(obs.longitude, obs.latitude);
+              const wkbResult = point.toWkb();
+              
+              // Convert WKB Uint8Array to Buffer
+              let wkbBuffer = null;
+              if (Buffer.isBuffer(wkbResult)) {
+                wkbBuffer = wkbResult;
+              } else if (wkbResult instanceof Uint8Array) {
+                wkbBuffer = Buffer.from(wkbResult);
+              } else if (typeof wkbResult === 'string') {
+                wkbBuffer = Buffer.from(wkbResult, 'hex');
+              } else {
+                wkbBuffer = Buffer.from(wkbResult);
+              }
+              
+              // Wrap with GeoPackage envelope
+              const gpkgBuffer = wrapWkbForGeoPackage(wkbBuffer, 4326);
+              
+              stmtINat.run(
+                obs.id, obs.common_name, obs.scientific_name,
+                obs.observation_date, obs.quality_grade, obs.user_login,
+                gpkgBuffer, obs.latitude, obs.longitude
+              );
+            } catch (e) {
+              console.error(`[GeoPackage] Error converting iNaturalist geometry for ${obs.id}:`, e.message);
+            }
+          }
+        });
+
+        insertINat(data.inaturalist);
+
+        db.prepare(`
+          INSERT INTO gpkg_geometry_columns 
+          (table_name, column_name, geometry_type_name, srs_id, z, m)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run('inaturalist', 'geom', 'POINT', 4326, 0, 0);
+
+        db.prepare(`
+          INSERT INTO gpkg_contents 
+          (table_name, data_type, identifier, description, last_change, min_x, min_y, max_x, max_y, srs_id)
+          VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?)
+        `).run('inaturalist', 'features', 'inaturalist', 
+          'iNaturalist Species Observations', -180, -90, 180, 90, 4326);
+      }
+
+      // Create HUC12 table
+      if (data.huc12 && data.huc12.length > 0) {
+        console.log('[GeoPackage] Creating huc12 table...');
+        db.exec(`
+          CREATE TABLE huc12 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            huc12 TEXT,
+            huc10 TEXT,
+            huc8 TEXT,
+            name TEXT,
+            area_acres REAL,
+            downstream_huc12 TEXT,
+            states TEXT,
+            geom BLOB
+          )
+        `);
+
+        const stmtHUC = db.prepare(`
+          INSERT INTO huc12 
+          (huc12, huc10, huc8, name, area_acres, downstream_huc12, states, geom)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const insertHUC = db.transaction((records) => {
+          for (const huc of records) {
+            // Convert GeoJSON geometry to WKB binary format for GeoPackage
+            let gpkgBuffer = null;
+            if (huc.geometry) {
+              try {
+                const geom = wkx.Geometry.fromGeoJSON(huc.geometry);
+                const wkbResult = geom.toWkb();
+                
+                // Convert WKB Uint8Array to Buffer
+                let wkbBuffer = null;
+                if (Buffer.isBuffer(wkbResult)) {
+                  wkbBuffer = wkbResult;
+                } else if (wkbResult instanceof Uint8Array) {
+                  wkbBuffer = Buffer.from(wkbResult);
+                } else if (typeof wkbResult === 'string') {
+                  wkbBuffer = Buffer.from(wkbResult, 'hex');
+                } else {
+                  wkbBuffer = Buffer.from(wkbResult);
+                }
+                
+                // Wrap with GeoPackage envelope
+                gpkgBuffer = wrapWkbForGeoPackage(wkbBuffer, 4326);
+                
+                console.log(`[GeoPackage] Successfully converted HUC12 geometry for ${huc.huc12}`);
+              } catch (e) {
+                console.error(`[GeoPackage] Error converting HUC12 geometry for ${huc.huc12}:`, e.message);
+              }
+            } else {
+              console.warn(`[GeoPackage] No geometry found for HUC12 ${huc.huc12}`);
+            }
+            
+            stmtHUC.run(
+              huc.huc12 || 'N/A', 
+              huc.huc10 || 'N/A', 
+              huc.huc8 || 'N/A', 
+              huc.name || 'Unnamed', 
+              huc.area_acres || null, 
+              huc.downstream_huc12 || null, 
+              huc.states || null, 
+              gpkgBuffer
+            );
+          }
+        });
+
+        insertHUC(data.huc12);
+
+        db.prepare(`
+          INSERT INTO gpkg_geometry_columns 
+          (table_name, column_name, geometry_type_name, srs_id, z, m)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run('huc12', 'geom', 'POLYGON', 4326, 0, 0);
+
+        db.prepare(`
+          INSERT INTO gpkg_contents 
+          (table_name, data_type, identifier, description, last_change, min_x, min_y, max_x, max_y, srs_id)
+          VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?)
+        `).run('huc12', 'features', 'huc12', 
+          'HUC-12 Watershed Boundaries', -180, -90, 180, 90, 4326);
+      }
+
+      // Create flood zones table
+      if (data.floodZones && data.floodZones.length > 0) {
+        console.log('[GeoPackage] Creating flood_zones table...');
+        db.exec(`
+          CREATE TABLE flood_zones (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            objectid INTEGER,
+            flood_zone TEXT,
+            base_flood_elevation REAL,
+            zone_subtype TEXT,
+            sfha TEXT,
+            coastal_barrier TEXT,
+            firm_date TEXT,
+            geom BLOB
+          )
+        `);
+
+        const stmtFlood = db.prepare(`
+          INSERT INTO flood_zones 
+          (objectid, flood_zone, base_flood_elevation, zone_subtype, sfha, coastal_barrier, firm_date, geom)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const insertFlood = db.transaction((records) => {
+          for (const zone of records) {
+            // Convert GeoJSON geometry to WKB binary format for GeoPackage
+            let gpkgBuffer = null;
+            if (zone.geometry) {
+              try {
+                const geom = wkx.Geometry.fromGeoJSON(zone.geometry);
+                const wkbResult = geom.toWkb();
+                
+                // Convert WKB Uint8Array to Buffer
+                let wkbBuffer = null;
+                if (Buffer.isBuffer(wkbResult)) {
+                  wkbBuffer = wkbResult;
+                } else if (wkbResult instanceof Uint8Array) {
+                  wkbBuffer = Buffer.from(wkbResult);
+                } else if (typeof wkbResult === 'string') {
+                  wkbBuffer = Buffer.from(wkbResult, 'hex');
+                } else {
+                  wkbBuffer = Buffer.from(wkbResult);
+                }
+                
+                // Wrap with GeoPackage envelope
+                gpkgBuffer = wrapWkbForGeoPackage(wkbBuffer, 4326);
+                
+                console.log(`[GeoPackage] Successfully converted flood zone geometry for ${zone.objectid}`);
+              } catch (e) {
+                console.error(`[GeoPackage] Error converting flood zone geometry for ${zone.objectid}:`, e.message);
+              }
+            } else {
+              console.warn(`[GeoPackage] No geometry found for flood zone ${zone.objectid}`);
+            }
+            
+            stmtFlood.run(
+              zone.objectid, zone.flood_zone, zone.base_flood_elevation,
+              zone.zone_subtype, zone.sfha, zone.coastal_barrier, zone.firm_date, gpkgBuffer
+            );
+          }
+        });
+
+        insertFlood(data.floodZones);
+
+        db.prepare(`
+          INSERT INTO gpkg_geometry_columns 
+          (table_name, column_name, geometry_type_name, srs_id, z, m)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run('flood_zones', 'geom', 'POLYGON', 4326, 0, 0);
+
+        db.prepare(`
+          INSERT INTO gpkg_contents 
+          (table_name, data_type, identifier, description, last_change, min_x, min_y, max_x, max_y, srs_id)
+          VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?)
+        `).run('flood_zones', 'features', 'flood_zones', 
+          'FEMA Flood Hazard Zones', -180, -90, 180, 90, 4326);
+      }
+
+      db.close();
+      console.log('[GeoPackage] Database created successfully');
+
+      const buffer = fs.readFileSync(dbPath);
+      console.log('[GeoPackage] File read, size:', buffer.length);
+
+      // Clean up temp file
+      fs.unlinkSync(dbPath);
+
+      return buffer;
+    } catch (error) {
+      console.error('[GeoPackage] Error creating database:', error);
+      throw error;
+    }
+  }
+
+  // ============================================================================
   // MAIN EXPORT ENDPOINT
   // ============================================================================
 
@@ -959,10 +1619,10 @@ module.exports = function(pool) {
         });
       }
 
-      if (!['geojson', 'excel'].includes(format)) {
+      if (!['geojson', 'excel', 'geopackage'].includes(format)) {
         return res.status(400).json({
           success: false,
-          error: 'Invalid format. Must be "geojson" or "excel"'
+          error: 'Invalid format. Must be "geojson", "excel", or "geopackage"'
         });
       }
 
@@ -1062,6 +1722,22 @@ module.exports = function(pool) {
         fileBuffer = await generateGeoJSON(data, bbox);
         contentType = 'application/zip';
         filename = `export_${new Date().toISOString().split('T')[0]}.zip`;
+      } else if (format === 'geopackage') {
+        console.log('[Export] Generating GeoPackage file...');
+        console.log('[Export] Data to export:', {
+          waterQualityStations: data.waterQualityStations?.length || 0,
+          waterQualityResults: data.waterQualityResults?.length || 0,
+          ebirdLocations: data.ebirdLocations?.length || 0,
+          ebirdObservations: data.ebirdObservations?.length || 0,
+          climateStations: data.climateStations?.length || 0,
+          climateNormals: data.climateNormals?.length || 0,
+          inaturalist: data.inaturalist?.length || 0,
+          huc12: data.huc12?.length || 0,
+          floodZones: data.floodZones?.length || 0
+        });
+        fileBuffer = generateGeoPackage(data, bbox);
+        contentType = 'application/geopackage+sqlite3';
+        filename = `export_${new Date().toISOString().split('T')[0]}.gpkg`;
       } else {
         return res.status(400).json({
           success: false,
